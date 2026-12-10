@@ -269,6 +269,7 @@
         l.qty = Math.max(1, Math.round(Number(l.qty) || 1));
         l.prix = Number(l.prix) > 0 ? Number(l.prix) : 0;
         l.recu = Math.max(0, Math.round((Number(l.recu) || 0) * 100) / 100);
+        l.lienAuto = l.lienAuto === "nom" || l.lienAuto === "ref" ? l.lienAuto : null;
         // Retour fournisseur (boîtes non entrées en stock) : { qty, date, motif, note, statut }
         if (l.retour && typeof l.retour === "object" && Number(l.retour.qty) > 0) {
           l.retour = {
@@ -423,7 +424,12 @@
       let val;
       if (variable) {
         let j = s.indexOf(GS, i);
-        if (j === -1) j = Math.min(s.length, i + len);
+        if (j === -1) {
+          // Pas de séparateur transmis : on cherche la coupure la plus longue après
+          // laquelle la suite se lit entièrement comme des AI connus (ex. « …QE17280830 »)
+          j = Math.min(s.length, i + len);
+          for (let k = j; k > i; k--) { if (k < s.length && gs1Valide(s.slice(k))) { j = k; break; } }
+        }
         val = s.slice(i, j);
         i = j;
       } else {
@@ -495,12 +501,38 @@
     return out;
   }
 
+  // La chaîne se lit-elle entièrement comme une suite d'AI connus (dates valides) ?
+  function gs1Valide(t) {
+    let i = 0, n = 0;
+    while (i < t.length) {
+      while (t[i] === GS) i++;
+      if (i >= t.length) break;
+      const a2 = t.substr(i, 2), a3 = t.substr(i, 3), a4 = t.substr(i, 4);
+      let ai, len, variable = false;
+      if (AI_FIXED[a2] != null) { ai = a2; len = AI_FIXED[a2]; }
+      else if (AI_METRIC.test(a3) && /^\d{4}$/.test(a4)) { ai = a4; len = 6; }
+      // Sans séparateur, un AI à longueur variable n'est reconnu qu'après un AI fixe (sinon coupure arbitraire)
+      else if (n > 0 && AI_VAR[a2] != null) { ai = a2; len = AI_VAR[a2]; variable = true; }
+      else if (n > 0 && AI_VAR[a3] != null) { ai = a3; len = AI_VAR[a3]; variable = true; }
+      else return false;
+      i += ai.length;
+      let val;
+      if (variable) { let j = t.indexOf(GS, i); if (j === -1) j = Math.min(t.length, i + len); val = t.slice(i, j); i = j; }
+      else { val = t.substr(i, len); if (val.length < len) return false; i += len; }
+      if (!val) return false;
+      if ((ai === "17" || ai === "15" || ai === "11" || ai === "13") && !gs1Date(val)) return false;
+      if ((ai === "01" || ai === "02") && !/^\d{14}$/.test(val)) return false;
+      n++;
+    }
+    return n > 0;
+  }
+
   // AAMMJJ → ISO ; jour "00" = fin de mois
   function gs1Date(v) {
     if (!/^\d{6}$/.test(v)) return null;
     const yy = Number(v.slice(0, 2)), mm = Number(v.slice(2, 4));
     let dd = Number(v.slice(4, 6));
-    if (mm < 1 || mm > 12) return null;
+    if (mm < 1 || mm > 12 || dd > 31) return null;
     const year = 2000 + yy;
     if (dd === 0) dd = new Date(year, mm, 0).getDate(); // dernier jour du mois
     return year + "-" + String(mm).padStart(2, "0") + "-" + String(dd).padStart(2, "0");
@@ -1257,7 +1289,7 @@
       // Fusionne avec un lot identique (même réf, même péremption, même n° de lot)
       const same = p.lots.find(l => l.refId === refId && (l.peremption || null) === perempt && (l.lot || null) === lotNum);
       if (same) same.qty += qty;
-      else p.lots.push({ id: uid(), refId, qty, peremption: perempt, lot: lotNum, entree: todayIso() });
+      else p.lots.push({ id: uid(), refId, qty, peremption: perempt, lot: lotNum, entree: todayIso(), commandeId: rec ? rec.c.id : null, gtin: opts.scanned && opts.scanned.gtin ? opts.scanned.gtin : null });
       save(); closeModal();
       if (typeof opts.onDone === "function") { opts.onDone(qty, boites); }
       else { render(); toast(`＋${qty} ${p.name} (stock : ${stockTotal(p)})`); }
@@ -1965,11 +1997,12 @@
               ${p ? ` · <span data-goto="${p.id}" style="cursor:pointer;text-decoration:underline">${esc(p.name)}</span> (stock ${stockTotal(p)})` : ` · <span class="cmd-unlinked">non lié à un produit</span>`}</div>
             ${ret ? `<div class="cmd-retour-info" data-retour-tab title="Voir dans l'onglet Retours">↩ ${ret} boîte${ret > 1 ? "s" : ""} en retour · ${esc(RETOUR_LABEL[l.retour.statut])}${l.retour.motif ? " · " + esc(l.retour.motif) : ""}</div>` : ""}
           </div>
-          ${c.statut === "archivee" ? "" : `
           <div class="qty-btns">
+            ${p && l.recu > 0 ? `<button class="btn btn-sm" data-corr="${l.id}" title="Les boîtes sont allées dans le mauvais produit ? Déplacez-les vers le bon (ou créez-le)">✎ Produit</button>` : ""}
+            ${c.statut === "archivee" ? "" : `
             ${!done ? `<button class="btn btn-sm btn-primary" data-recu="${l.id}" title="${p ? "Valider la réception : entrée en stock" : "Rattacher à un produit (ou créer sa fiche) puis entrer en stock"}">✔ Reçu</button>
-            <button class="btn btn-sm btn-retour" data-retour="${l.id}" title="À renvoyer au fournisseur : ne rentre pas en stock">↩ Retour</button>` : (l.recu > 0 ? `<button class="btn btn-sm" data-unrecu="${l.id}" title="Annuler la réception (le stock n'est pas modifié)">↩</button>` : "")}
-          </div>`}
+            <button class="btn btn-sm btn-retour" data-retour="${l.id}" title="À renvoyer au fournisseur : ne rentre pas en stock">↩ Retour</button>` : (l.recu > 0 ? `<button class="btn btn-sm" data-unrecu="${l.id}" title="Annuler la réception (le stock n'est pas modifié)">↩</button>` : "")}`}
+          </div>
         </div>`;
     };
 
@@ -2020,11 +2053,102 @@
     };
     app.querySelectorAll("[data-recu]").forEach(b => b.onclick = () => recevoirLigne(c, b.dataset.recu, null));
     app.querySelectorAll("[data-retour]").forEach(b => b.onclick = () => openRetourModal(c, b.dataset.retour));
+    app.querySelectorAll("[data-corr]").forEach(b => b.onclick = () => openCorrigerProduitModal(c, b.dataset.corr));
     app.querySelectorAll("[data-retour-tab]").forEach(el => el.onclick = () => { cmdTab = "retours"; switchView("commandes"); });
     app.querySelectorAll("[data-unrecu]").forEach(b => b.onclick = () => {
       const l = c.lignes.find(x => x.id === b.dataset.unrecu); if (!l) return;
       l.recu = 0; c.statut = statutCommande(c); save(); render();
     });
+  }
+
+  /* =========================================================
+     CORRIGER LE PRODUIT D'UNE LIGNE REÇUE
+     Les boîtes sont entrées dans le mauvais produit (rattachement
+     automatique erroné) : on les déplace, avec le code scanné, vers le
+     bon produit — existant ou créé — et la ligne est re-rattachée.
+     ========================================================= */
+  function openCorrigerProduitModal(c, ligneId) {
+    const l = c.lignes.find(x => x.id === ligneId); if (!l) return;
+    const pCur = l.produitId ? produit(l.produitId) : null; if (!pCur) return;
+    const rCur = l.refId ? reference(pCur, l.refId) : null;
+    // Lots candidats : entrés pour cette commande (ou, pour les anciennes données, entrés depuis sa date)
+    const lotsCand = pCur.lots.filter(x => x.commandeId === c.id || (!x.commandeId && x.entree && x.entree >= c.date));
+    const gtinsLots = new Set(lotsCand.map(x => x.gtin).filter(Boolean).map(normGtin));
+    const codes = rCur ? rCur.gtins.slice() : [];
+    openModal("✎ Déplacer vers le bon produit", `
+      <div class="scan-result-prod">
+        <div class="p-name">${esc(nomLigne(l))}</div>
+        <div class="p-sub">Actuellement rattachée à <strong>${esc(pCur.name)}</strong> (stock ${stockTotal(pCur)}) — commande ${esc(c.numero || "")} ${esc(nomFournisseurCommande(c))}</div>
+      </div>
+      <div class="field full"><label>Boîtes à déplacer (entrées pour cette commande)</label>
+        ${lotsCand.length ? lotsCand.map(x => `<label class="check-row"><input type="checkbox" data-lot="${x.id}" checked> ${x.qty} × ${x.peremption ? "exp. " + fmtDate(x.peremption) : "sans péremption"}${x.lot ? " · lot " + esc(x.lot) : ""} · entré le ${fmtDate(x.entree)}</label>`).join("")
+          : '<div class="lot-sub">Aucun lot de ce produit entré depuis la commande : seuls la ligne et le code seront re-rattachés.</div>'}</div>
+      ${codes.length ? `<div class="field full"><label>Codes scannés à transférer (réf. ${esc(rCur.ref || "")})</label>
+        ${codes.map((g, i) => `<label class="check-row"><input type="checkbox" data-gtin="${i}" ${gtinsLots.has(normGtin(g)) || (!gtinsLots.size && i === codes.length - 1 && codes.length > 1) ? "checked" : ""}> ${esc(g)}${i === codes.length - 1 ? ' <span class="lot-sub">(dernier ajouté)</span>' : ""}</label>`).join("")}
+        <div class="field-hint">Un code resté sur le mauvais produit y ramènerait les prochains scans.</div></div>` : ""}
+      <div id="cp-choose">
+        <div class="field full"><label>Vers quel produit ?</label><input id="cp-search" placeholder="Tapez quelques lettres pour filtrer…" autocomplete="off"></div>
+        <div id="cp-list" class="as-list"></div>
+      </div>
+      <div id="cp-new" hidden>
+        <div class="form-grid">
+          <div class="field full"><label>Nom du nouveau produit</label><input id="cp-name" value="${esc(nomLigne(l))}"></div>
+          <div class="field"><label>Catégorie</label><select id="cp-cat">${state.categories.map(cat => `<option value="${cat.id}" ${cat.id === pCur.categorieId ? "selected" : ""}>${esc(cat.name)}</option>`).join("")}</select></div>
+          <div class="field"><label>Unité</label><input id="cp-unite" value="${esc(pCur.unite || "boîte")}"></div>
+        </div>
+      </div>`,
+      `<button class="btn" data-cancel style="justify-content:center">Annuler</button>
+       <button class="btn" data-new style="flex:1;justify-content:center">＋ Nouveau produit</button>
+       <button class="btn btn-primary" data-ok style="flex:1;justify-content:center" disabled>Déplacer</button>`);
+    const searchEl = document.getElementById("cp-search"), listEl = document.getElementById("cp-list");
+    const chooseEl = document.getElementById("cp-choose"), newEl = document.getElementById("cp-new");
+    const okBtn = modalRoot.querySelector("[data-ok]"), newBtn = modalRoot.querySelector("[data-new]");
+    let selectedId = null, modeCreate = false;
+    function renderList() {
+      const q = searchEl.value.trim().toLowerCase();
+      let prods = state.produits.filter(p => p.id !== pCur.id).sort((a, b) => a.name.localeCompare(b.name, "fr"));
+      if (q) prods = prods.filter(p => p.name.toLowerCase().includes(q) || p.references.some(r => (r.ref || "").toLowerCase().includes(q) || (r.designation || "").toLowerCase().includes(q)));
+      listEl.innerHTML = prods.slice(0, 50).map(p => `<button type="button" class="as-item ${p.id === selectedId ? "sel" : ""}" data-pick="${p.id}">${esc(p.name)}<div class="as-cat">${esc((categorie(p.categorieId) || {}).name || "")} · stock ${stockTotal(p)}</div></button>`).join("")
+        || '<div class="as-cat" style="padding:12px">Aucun produit ne correspond — utilisez « ＋ Nouveau produit ».</div>';
+      listEl.querySelectorAll("[data-pick]").forEach(b => b.onclick = () => { selectedId = b.dataset.pick; listEl.querySelectorAll(".as-item").forEach(x => x.classList.toggle("sel", x.dataset.pick === selectedId)); okBtn.disabled = false; });
+    }
+    searchEl.oninput = renderList; searchEl.value = (l.designation || "").split(/\s+/).filter(w => w.length >= 4).slice(0, 2).join(" "); renderList();
+    if (!listEl.querySelector("[data-pick]")) { searchEl.value = ""; renderList(); }
+    newBtn.onclick = () => { modeCreate = !modeCreate; chooseEl.hidden = modeCreate; newEl.hidden = !modeCreate; newBtn.textContent = modeCreate ? "← Produit existant" : "＋ Nouveau produit"; okBtn.textContent = modeCreate ? "Créer et déplacer" : "Déplacer"; okBtn.disabled = modeCreate ? false : !selectedId; };
+    modalRoot.querySelector("[data-cancel]").onclick = closeModal;
+    okBtn.onclick = () => {
+      let p2;
+      if (modeCreate) {
+        const name = document.getElementById("cp-name").value.trim(); if (!name) { toast("Donnez un nom au produit."); return; }
+        p2 = { id: uid(), categorieId: document.getElementById("cp-cat").value, name, unite: document.getElementById("cp-unite").value.trim() || "boîte",
+          stockIdeal: 0, seuilMini: 0, alertePeremption: lotsCand.some(x => x.peremption), delaiAlerteMois: 3, enCave: false, note: "", references: [], lots: [] };
+        state.produits.push(p2);
+      } else { p2 = produit(selectedId); if (!p2) return; }
+      const lotIds = new Set([...modalRoot.querySelectorAll("[data-lot]:checked")].map(e => e.dataset.lot));
+      const gtinIdx = new Set([...modalRoot.querySelectorAll("[data-gtin]:checked")].map(e => Number(e.dataset.gtin)));
+      l.refId = null; l.lienAuto = null;
+      const r2 = assurerReferenceLigne(p2, l, c, null);
+      // Déplacement des lots
+      let moved = 0;
+      pCur.lots.filter(x => lotIds.has(x.id)).forEach(x => {
+        pCur.lots = pCur.lots.filter(y => y.id !== x.id);
+        const same = p2.lots.find(y => y.refId === r2.id && (y.peremption || null) === (x.peremption || null) && (y.lot || null) === (x.lot || null));
+        if (same) same.qty += x.qty; else p2.lots.push(Object.assign({}, x, { refId: r2.id }));
+        moved += x.qty;
+      });
+      // Transfert des codes scannés
+      if (rCur) {
+        const keep = [], move = [];
+        rCur.gtins.forEach((g, i) => (gtinIdx.has(i) ? move : keep).push(g));
+        rCur.gtins = keep;
+        move.forEach(g => { if (!r2.gtins.some(x => normGtin(x) === normGtin(g))) r2.gtins.push(g); });
+        if (rCur.cond > 1 && !(r2.cond > 1)) r2.cond = rCur.cond;
+        // Référence ajoutée à tort par la réception (même réf. que la ligne), désormais inutilisée : on la retire
+        if (l.ref && normRef(rCur.ref) === normRef(l.ref) && pCur.references.length > 1 && !pCur.lots.some(y => y.refId === rCur.id) && !rCur.gtins.length) pCur.references = pCur.references.filter(x => x.id !== rCur.id);
+      }
+      save(); closeModal(); render();
+      toast(`✔ ${moved ? moved + " boîte" + (moved > 1 ? "s" : "") + " déplacée" + (moved > 1 ? "s" : "") + " vers " : "Ligne rattachée à "}${p2.name}`);
+    };
   }
 
   /* =========================================================
@@ -2126,6 +2250,7 @@
       else { render(); toast(`✔ ${nomLigne(l)} — ${l.recu}/${l.qty} reçu${l.recu > 1 ? "s" : ""}`); }
     };
     if (!p) { openLierLigneModal(c, l, scanned || null); return; }
+    if (l.lienAuto === "nom" && l.recu === 0) { openLierLigneModal(c, l, scanned || null, { suggere: p.id }); return; }
     if (p) {
       const refOk = l.refId && reference(p, l.refId) ? l.refId : (p.references[0] ? p.references[0].id : null);
       openEntreeModal(p.id, {
@@ -2178,15 +2303,19 @@
 
   // « ✔ Reçu » (ou scan) sur une ligne qui n'est pas encore un produit du stock :
   // rattacher à un produit existant, ou créer sa fiche — puis entrée en stock.
-  function openLierLigneModal(c, l, parsed) {
+  function openLierLigneModal(c, l, parsed, opts) {
+    opts = opts || {};
     const reste = attenduLigne(l);
-    openModal("Cet article n'est pas encore dans le stock", `
+    const pSug = opts.suggere ? produit(opts.suggere) : null;
+    openModal(pSug ? "Quel produit du stock ?" : "Cet article n'est pas encore dans le stock", `
       <div class="scan-result-prod">
         <div class="p-name">${esc(nomLigne(l))}</div>
         <div class="p-sub">${reste} attendu${reste > 1 ? "s" : ""}${l.ref ? " · réf " + esc(l.ref) : ""}${l.prix ? " · " + fmtEur(l.prix) : ""} — commande ${esc(c.numero || "")} ${esc(nomFournisseurCommande(c))}</div>
       </div>
+      ${pSug ? `<div class="cond-box" style="margin-bottom:10px"><div class="cond-title">⚠ Produit proposé d'après le nom : <strong>${esc(pSug.name)}</strong></div>
+        <div class="lot-sub">Vérifiez : si c'est bien ce produit, validez. Si c'est un article différent (autre taille, autre référence), choisissez-le dans la liste ou créez-le avec « ＋ Nouveau produit ».</div></div>` : ""}
       <div id="ll-choose">
-        <div class="field full"><label>C'est une nouvelle référence d'un produit déjà suivi ? Choisissez-le (le code et la réf. seront ajoutés à sa fiche) :</label>
+        <div class="field full"><label>${pSug ? "Produit du stock correspondant :" : "C'est une nouvelle référence d'un produit déjà suivi ? Choisissez-le (le code et la réf. seront ajoutés à sa fiche) :"}</label>
           <input id="ll-search" placeholder="Tapez quelques lettres pour filtrer…" autocomplete="off"></div>
         <div id="ll-list" class="as-list"></div>
       </div>
@@ -2205,9 +2334,10 @@
     const searchEl = document.getElementById("ll-search"), listEl = document.getElementById("ll-list");
     const chooseEl = document.getElementById("ll-choose"), newEl = document.getElementById("ll-new");
     const okBtn = modalRoot.querySelector("[data-ok]"), newBtn = modalRoot.querySelector("[data-new]");
-    let selectedId = null, modeCreate = false;
+    let selectedId = pSug ? pSug.id : null, modeCreate = false;
+    if (pSug) okBtn.disabled = false;
     // Pré-filtre avec les premiers mots de la désignation
-    const mots = (l.designation || "").split(/\s+/).filter(w => w.length >= 4).slice(0, 2).join(" ");
+    const mots = pSug ? "" : (l.designation || "").split(/\s+/).filter(w => w.length >= 4).slice(0, 2).join(" ");
     function renderList() {
       const q = searchEl.value.trim().toLowerCase();
       let prods = state.produits.slice().sort((a, b) => a.name.localeCompare(b.name, "fr"));
@@ -2247,6 +2377,8 @@
       } else {
         p = produit(selectedId); if (!p) return;
       }
+      if (modeCreate || p.id !== l.produitId) l.refId = null; // autre produit que la proposition : nouvelle référence
+      l.lienAuto = null;
       assurerReferenceLigne(p, l, c, parsed ? parsed.gtin : null);
       save(); closeModal();
       recevoirLigne(c, l.id, parsed);
@@ -2271,7 +2403,7 @@
           const p = l.produitId ? produit(l.produitId) : null;
           return `<button type="button" class="as-item" data-pick="${l.id}">${esc(nomLigne(l))}
             <div class="as-cat">${attenduLigne(l)} attendu${attenduLigne(l) > 1 ? "s" : ""}${l.ref ? " · réf " + esc(l.ref) : ""}${l.prix ? " · " + fmtEur(l.prix) : ""}
-            ${p ? " · produit du stock : " + esc(p.name) : ' · <span class="cmd-unlinked">nouveau produit à créer</span>'}</div></button>`;
+            ${p ? (l.lienAuto === "nom" && l.recu === 0 ? ' · <span class="cmd-unlinked">produit proposé d\'après le nom : ' + esc(p.name) + ' (à vérifier)</span>' : " · produit du stock : " + esc(p.name)) : ' · <span class="cmd-unlinked">nouveau produit à créer</span>'}</div></button>`;
         }).join("") : '<div class="as-cat" style="padding:12px">Toutes les lignes de cette commande sont déjà reçues.</div>'}
       </div>`,
       `<button class="btn" data-cancel style="justify-content:center">Annuler</button>
@@ -2294,6 +2426,7 @@
       const p = chosen.produitId ? produit(chosen.produitId) : null;
       // Pas encore un produit du stock : rattacher à un produit existant (nouvelle référence) ou créer la fiche
       if (!p) { closeModal(); openLierLigneModal(c, chosen, parsed); return; }
+      if (chosen.lienAuto === "nom" && chosen.recu === 0) { closeModal(); openLierLigneModal(c, chosen, parsed, { suggere: p.id }); return; }
       assurerReferenceLigne(p, chosen, c, parsed.gtin);
       save(); closeModal();
       recevoirLigne(c, chosen.id, parsed);
@@ -2388,7 +2521,7 @@
         row.querySelector(".cm-prix").oninput = (e) => { l.prix = parsePrix(e.target.value); };
         row.querySelector(".cm-prod").onchange = (e) => {
           l.produitId = e.target.value || null;
-          l.refId = null;
+          l.refId = null; l.lienAuto = null;
           const p = l.produitId ? produit(l.produitId) : null;
           if (p) {
             // Référence du produit correspondant à la réf. saisie, sinon celle du fournisseur choisi
@@ -2437,7 +2570,7 @@
     };
   }
   const MOTS_GENERIQUES = new Set(["taille", "boite", "boites", "carton", "cartons", "sachet", "sachets", "paquet", "lot", "pour", "avec", "sans", "des", "les",
-    "une", "conditionnement", "vente", "couleur", "dimension", "unite", "unites", "pcs", "piece", "pieces", "flacon", "tube", "kit", "set", "type", "modele", "option", "ref", "reference"]);
+    "une", "conditionnement", "vente", "couleur", "dimension", "unite", "unites", "pcs", "piece", "pieces", "flacon", "tube", "kit", "set", "type", "modele", "option", "ref", "reference", "dentaire", "dentaires", "medical", "medicale", "medicaux", "sterile", "steriles", "jetable", "jetables", "usage", "unique"]);
   function normRef(r) { return String(r || "").toUpperCase().replace(/[^A-Z0-9]/g, ""); }
 
   /* =========================================================
@@ -2491,20 +2624,24 @@
     const nr = normRef(l.ref);
     if (nr && nr.length >= 3) {
       for (const p of state.produits) for (const r of p.references) {
-        if (normRef(r.ref) === nr) { l.produitId = p.id; l.refId = r.id; return; }
+        if (normRef(r.ref) === nr) { l.produitId = p.id; l.refId = r.id; l.lienAuto = "ref"; return; }
       }
     }
     const tokens = (l.designation || "").toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "")
       .split(/[^a-z0-9]+/).filter(t => t.length >= 3 && !MOTS_GENERIQUES.has(t));
-    if (tokens.length < 2) return;
+    const nums = tokens.filter(t => /\d/.test(t)), alpha = tokens.filter(t => !/\d/.test(t));
+    if (alpha.length < 2) return;
     let best = null;
     state.produits.forEach(p => {
       const hay = (p.name + " " + p.references.map(r => r.designation || "").join(" ")).toLowerCase()
         .normalize("NFD").replace(/[̀-ͯ]/g, "");
-      const score = tokens.filter(t => hay.includes(t)).length;
+      // Les jetons chiffrés (30g, 0,30, 21, a3…) distinguent les variantes : tous doivent correspondre
+      if (nums.some(t => !hay.includes(t))) return;
+      const score = alpha.filter(t => hay.includes(t)).length;
       if (score >= 2 && (!best || score > best.score)) best = { p, score };
     });
-    if (best && best.score >= Math.max(2, Math.ceil(tokens.length * 0.6))) {
+    if (best && best.score >= Math.max(2, Math.ceil(alpha.length * 0.6))) {
+      l.lienAuto = "nom"; // proposition d'après le nom : à confirmer à la réception
       l.produitId = best.p.id;
       const r = best.p.references.find(x => fournisseurId && x.fournisseurId === fournisseurId) || null;
       l.refId = r ? r.id : null;
