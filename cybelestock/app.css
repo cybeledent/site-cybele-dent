@@ -625,3 +625,7 @@ svg.ico { flex-shrink: 0; vertical-align: middle; }
   .cmd-line .grow { flex-basis: calc(100% - 60px); }
   .cmd-line .qty-btns { flex-basis: 100%; justify-content: flex-end; }
 }
+/* Cases à cocher en liste (correction de produit) */
+.check-row { display: flex; align-items: center; gap: 8px; padding: 6px 0; font-size: .92rem; border-bottom: 1px solid var(--line); }
+.check-row:last-of-type { border-bottom: none; }
+.check-row input { width: 18px; height: 18px; flex: 0 0 18px; }
